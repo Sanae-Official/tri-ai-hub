@@ -6,7 +6,8 @@ param(
 $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$TargetVbs = Join-Path $ScriptDir "start_dsh_watchdog.vbs"
+$RepoRoot = Split-Path -Parent $ScriptDir
+$TargetPy = Join-Path $ScriptDir "dsh_watchdog.py"
 $StartupDir = [Environment]::GetFolderPath("Startup")
 $ShortcutPath = Join-Path $StartupDir "Tri-AI-DSH-Watchdog.lnk"
 
@@ -20,17 +21,52 @@ if ($Uninstall) {
     exit 0
 }
 
+function Resolve-PythonW {
+    param([string]$Root)
+
+    $candidates = @(
+        (Join-Path $Root ".venv\Scripts\pythonw.exe")
+    )
+
+    $cmdPyw = Get-Command pythonw.exe -All -ErrorAction SilentlyContinue |
+        Where-Object { $_.Source -and $_.Source -notlike "*\WindowsApps\*" } |
+        Select-Object -ExpandProperty Source
+    if ($cmdPyw) { $candidates += $cmdPyw }
+
+    $cmdPy = Get-Command python.exe -All -ErrorAction SilentlyContinue |
+        Where-Object { $_.Source -and $_.Source -notlike "*\WindowsApps\*" } |
+        Select-Object -ExpandProperty Source
+    foreach ($py in $cmdPy) {
+        $siblingPyw = Join-Path (Split-Path -Parent $py) "pythonw.exe"
+        if (Test-Path $siblingPyw) { $candidates += $siblingPyw }
+    }
+
+    $candidates += (Join-Path $Root ".venv\Scripts\python.exe")
+    if ($cmdPy) { $candidates += $cmdPy }
+
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path $c)) {
+            return $c
+        }
+    }
+    throw "Could not locate pythonw.exe or python.exe. Please install Python 3 or create .venv first."
+}
+
+$PythonExe = Resolve-PythonW -Root $RepoRoot
+
 $wsh = New-Object -ComObject WScript.Shell
 $sc = $wsh.CreateShortcut($ShortcutPath)
-$sc.TargetPath = "wscript.exe"
-$sc.Arguments = "`"$TargetVbs`""
-$sc.WorkingDirectory = $ScriptDir
+$sc.TargetPath = $PythonExe
+$sc.Arguments = "`"$TargetPy`""
+$sc.WorkingDirectory = $RepoRoot
+$sc.WindowStyle = 7
 $sc.Description = "Tri-AI Hub DSH Auto-Reconnect Watchdog"
 $sc.Save()
 
 Write-Output "Installed startup shortcut: $ShortcutPath"
+Write-Output "Target: $PythonExe `"$TargetPy`""
 
 if ($StartNow) {
-    Start-Process -FilePath "wscript.exe" -ArgumentList "`"$TargetVbs`"" -WorkingDirectory $ScriptDir
+    Start-Process -FilePath $PythonExe -ArgumentList "`"$TargetPy`"" -WorkingDirectory $RepoRoot -WindowStyle Hidden
     Write-Output "Started DSH watchdog in background."
 }
