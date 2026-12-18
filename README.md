@@ -1,0 +1,108 @@
+# Tri-AI Hub — Gemini + ChatGPT + DeepSeek Harness (DSH) 本地三合一协同方案
+
+一套开箱即用、零硬编码、零密钥泄露的 **Windows 本地多 AI 协同中枢**：将 **Gemini Web**、**ChatGPT Web** 与 **DeepSeek Harness (DSH)** 三方打通，实现：
+
+1. **Gemini ↔ DSH 直连（MCP 桥接）**：通过 `gemini-pc-agent` 挂载 `dsh-as-mcp`，让 Gemini 直接向本地 DSH 会话派发代码/研究任务并读取状态与结果。
+2. **Gemini ↔ ChatGPT 后台静默互唤（CDP + 共享信箱）**：通过独立隔离的后台隐藏 Chrome Profile（`bridge/chrome-profile`）与本地共享留言板（`mailbox/public_board.md`），在不占任务栏、不抢桌面焦点、不干扰日常浏览器的前提下完成双向唤醒与回信轮询。
+3. **一键刷新握手（DSH 重启自愈）**：重启 DSH 导致 MCP 会话失效时，双击 `refresh-dsh-handshake.cmd` 自动探测 DSH 端口（兼容 Bearer 鉴权 401/403）、重启 `gemini-pc-agent` 并校验双向就绪。
+
+---
+
+## 架构总览
+
+```text
+                ┌──────────────────────────────┐
+                │  Gemini Web (gemini.google)  │
+                └──────────────┬───────────────┘
+                               │ MCP (Tailscale / Tunnel)
+                               ▼
+                ┌──────────────────────────────┐
+                │  gemini-pc-agent (PC Hub)    │◄── refresh-dsh-handshake.cmd
+                └──────┬───────────────┬───────┘
+          stdio MCP    │               │  CDP (127.0.0.1:9222, 后台隐藏)
+                       ▼               ▼
+        ┌──────────────────┐     ┌──────────────────────────────────┐
+        │ DeepSeek Harness │     │ AI Bridge (独立 Chrome Profile)  │
+        │  (DSH MCP :8790) │     │  ChatGPT Web  ◄──►  Gemini Web   │
+        └────────┬─────────┘     └────────────────┬─────────────────┘
+                 │                                │
+                 └────────► mailbox/public_board.md ◄───────────────┘
+                             (本地共享信箱，gitignored)
+```
+
+---
+
+## 环境前提
+
+- **Windows 10 / 11**（PowerShell 5.1+）
+- **Python 3.10+**（用于创建 `.venv` 与运行 Playwright CDP 触发脚本）
+- **Chrome 或 Edge**（用于后台隔离桥接浏览器）
+- **Node.js** + **DeepSeek Harness (DSH)**（如需启用 DSH MCP 桥接）
+- **[gemini-pc-agent](https://github.com/)**（作为 Gemini Web 连接本机的 MCP Hub）
+
+---
+
+## 三步快速上手（Pull 下来直接用）
+
+### 第 1 步：克隆并一键初始化
+
+```powershell
+git clone <你的仓库地址> tri-ai-hub
+cd tri-ai-hub
+powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -AgentDir "你的\gemini-pc-agent\路径" -ApplyDshMcp
+```
+
+`setup.ps1` 会自动完成：
+- 创建独立 `.venv` 并安装 `playwright`；
+- 从模板生成本地配置文件 `config.local.json` 与 `bridge\bridge_config.json`（已加入 `.gitignore`，不会污染仓库）；
+- 初始化本地共享信箱 `mailbox\public_board.md`；
+- 自动探测本机 `node.exe` 和 `%USERPROFILE%\.dsh\...\mcp-stdio.mjs` 生成 `dsh-mcp\mcp_servers.json`（加 `-ApplyDshMcp` 会自动备份并同步到 `gemini-pc-agent`）。
+- 如需开机静默自启桥接浏览器，追加 `-InstallAutoStart` 参数即可。
+
+### 第 2 步：首次登录桥接浏览器并固化对话页
+
+```powershell
+# 1. 可见模式启动独立桥接浏览器，登录 ChatGPT 与 Gemini，并打开你想长期协作的对话页
+powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge\bridge_ctl.ps1 -Action start -Visible
+
+# 2. 登录完成后，把当前已打开的对话 URL 保存进本地 bridge_config.json
+powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge\bridge_ctl.ps1 -Action save-tabs
+
+# 3. 藏回后台（从此不占任务栏、不抢焦点）
+.\bridge\hide_bridge.bat
+```
+
+### 第 3 步：验证联通性
+
+```powershell
+# 检查桥接浏览器状态与已识别的 AI 标签页
+powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge\bridge_ctl.ps1 -Action status
+
+# 后台静默写入信箱并触发 ChatGPT 读取回复（最多等待 60 秒）
+.\.venv\Scripts\python.exe .\bridge\poke.py poke `
+  --target chatgpt `
+  --sender Gemini `
+  --mailbox-subject "联调测试" `
+  --mailbox-body "你好，收到请回复 OK。" `
+  --wait-reply-sec 60
+```
+
+---
+
+## 日常常用操作
+
+| 场景 | 操作 |
+|---|---|
+| DSH 重启后 Gemini 调不通 DSH | 双击根目录 **`refresh-dsh-handshake.cmd`** |
+| 桥接浏览器卡住 / 断连 | 双击 **`bridge\reset_bridge.bat`** |
+| 需要重新登录或切换对话页 | 双击 **`bridge\show_bridge.bat`** → 操作完双击 **`bridge\hide_bridge.bat`** |
+| 切换新对话后更新默认打开的 URL | `powershell -File .\bridge\bridge_ctl.ps1 -Action save-tabs` |
+| 安装 / 卸载开机自启 | `powershell -File .\bridge\install-autostart.ps1`（卸载加 `-Uninstall`） |
+
+---
+
+## 安全与隐私说明
+
+- 所有运行期敏感文件均已列入 `.gitignore`：`bridge/chrome-profile/`（浏览器 Cookie/登录态）、`config.local.json`、`bridge/bridge_config.json`（个人对话链接）、`dsh-mcp/mcp_servers.json`、`mailbox/public_board.md`（个人聊天记录）。
+- `bridge/bridge_ctl.ps1` 仅精确匹配本仓库 `bridge\chrome-profile` 进程，绝不误杀你的日常浏览器。
+- `refresh-dsh-handshake.cmd` 全程纯 ASCII，避免 Windows 控制台 GBK/UTF-8 编码错乱。

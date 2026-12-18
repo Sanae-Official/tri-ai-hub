@@ -1,0 +1,9 @@
+{
+  "port": 9222,
+  "hide_on_start": true,
+  "mailbox_path": "../mailbox/public_board.md",
+  "urls": [
+    "https://chatgpt.com/",
+    "https://gemini.google.com/app"
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "gemini_pc_agent_dir": "C:\\Tools\\gemini-pc-agent",
+  "agent_start_mode": "tailscale",
+  "agent_admin_url": "http://127.0.0.1:8768/",
+  "dsh_mcp_url": "http://127.0.0.1:8790/mcp",
+  "mailbox_path": "mailbox/public_board.md",
+  "cdp_port": 9222
+}

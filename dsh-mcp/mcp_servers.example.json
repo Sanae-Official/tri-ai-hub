@@ -1,0 +1,19 @@
+{
+  "servers": [
+    {
+      "id": "dsh",
+      "name": "DSH as MCP",
+      "transport": "stdio",
+      "command": "C:\\Program Files\\nodejs\\node.exe",
+      "args": [
+        "C:\\Users\\YOUR_USERNAME\\.dsh\\profiles\\desktop\\node_modules\\dsh-as-mcp\\bin\\mcp-stdio.mjs"
+      ],
+      "url": "",
+      "headers": {},
+      "env": {
+        "DSH_AS_MCP_URL": "http://127.0.0.1:8790/mcp"
+      },
+      "enabled": true
+    }
+  ]
+}

@@ -1,0 +1,304 @@
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+from playwright.sync_api import Page, sync_playwright
+
+BRIDGE_DIR = Path(__file__).resolve().parent
+REPO_ROOT = BRIDGE_DIR.parent
+DEFAULT_CONFIG_PATH = BRIDGE_DIR / "bridge_config.json"
+DEFAULT_MAILBOX_PATH = REPO_ROOT / "mailbox" / "public_board.md"
+
+TARGET_SPECS: dict[str, dict[str, Any]] = {
+    "chatgpt": {
+        "display": "ChatGPT",
+        "host_hints": ["chatgpt.com", "chat.openai.com"],
+        "input_selectors": [
+            "#prompt-textarea",
+            'div[id="prompt-textarea"][contenteditable="true"]',
+            'div.ProseMirror[contenteditable="true"]',
+            'textarea[data-id="root"]',
+        ],
+        "send_selectors": [
+            'button[data-testid="send-button"]',
+            'button[aria-label*="Send" i]',
+            'button[aria-label*="发送"]',
+        ],
+        "busy_selectors": [
+            'button[data-testid="stop-button"]',
+            'button[aria-label*="Stop" i]',
+            'button[aria-label*="停止"]',
+        ],
+    },
+    "gemini": {
+        "display": "Gemini",
+        "host_hints": ["gemini.google.com"],
+        "input_selectors": [
+            'div.ql-editor[contenteditable="true"]',
+            'rich-textarea div[contenteditable="true"]',
+            'div[role="textbox"][contenteditable="true"]',
+        ],
+        "send_selectors": [
+            "button.send-button",
+            'button[aria-label*="Send" i]',
+            'button[aria-label*="发送"]',
+        ],
+        "busy_selectors": [
+            'button[aria-label*="Stop" i]',
+            'button[aria-label*="停止"]',
+        ],
+    },
+}
+
+
+def load_bridge_config() -> dict[str, Any]:
+    if DEFAULT_CONFIG_PATH.is_file():
+        try:
+            return json.loads(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8-sig"))
+        except Exception:
+            pass
+    return {"port": 9222, "mailbox_path": str(DEFAULT_MAILBOX_PATH)}
+
+
+def resolve_mailbox_path(explicit: str | None) -> Path:
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    cfg = load_bridge_config()
+    raw = str(cfg.get("mailbox_path") or "").strip()
+    if not raw:
+        return DEFAULT_MAILBOX_PATH
+    p = Path(raw)
+    return p.resolve() if p.is_absolute() else (BRIDGE_DIR / p).resolve()
+
+
+def detect_target(url: str) -> str:
+    low = (url or "").lower()
+    for name, spec in TARGET_SPECS.items():
+        if any(h in low for h in spec["host_hints"]):
+            return name
+    return "other"
+
+
+def collect_pages(browser) -> list[Page]:
+    pages: list[Page] = []
+    for ctx in browser.contexts:
+        for p in ctx.pages:
+            pages.append(p)
+    return pages
+
+
+def find_first_visible(page: Page, selectors: list[str], timeout_ms: int = 1500):
+    for sel in selectors:
+        loc = page.locator(sel).first
+        try:
+            if loc.count() > 0 and loc.is_visible(timeout=timeout_ms):
+                return loc, sel
+        except Exception:
+            continue
+    return None, None
+
+
+def append_mailbox_message(mailbox_path: Path, sender: str, receiver: str, subject: str, body: str) -> int:
+    mailbox_path.parent.mkdir(parents=True, exist_ok=True)
+    now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+    block = (
+        f"\n\n---\n\n"
+        f"### [{now_str}] {sender} -> {receiver} | {subject}\n"
+        f"- **Status**: `PENDING`\n"
+        f"- **Message**: {body}\n"
+        f"- **Mailbox**: `{mailbox_path}`\n"
+    )
+    with mailbox_path.open("a", encoding="utf-8") as f:
+        f.write(block)
+    return mailbox_path.stat().st_size
+
+
+def wait_for_mailbox_reply(mailbox_path: Path, baseline_size: int, timeout_sec: int, poll_sec: float = 2.0) -> dict[str, Any]:
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        if mailbox_path.exists():
+            cur_size = mailbox_path.stat().st_size
+            if cur_size > baseline_size:
+                raw = mailbox_path.read_bytes()
+                new_text = raw[baseline_size:].decode("utf-8", errors="replace").strip()
+                if new_text:
+                    return {"received": True, "reply_text": new_text, "new_size": cur_size}
+        time.sleep(poll_sec)
+    return {
+        "received": False,
+        "reply_text": "",
+        "new_size": mailbox_path.stat().st_size if mailbox_path.exists() else 0,
+    }
+
+
+def make_cdp_endpoint(host: str, port: int) -> str:
+    return f"http://{host}:{port}"
+
+
+def cmd_status(host: str, port: int) -> dict[str, Any]:
+    endpoint = make_cdp_endpoint(host, port)
+    with sync_playwright() as p:
+        try:
+            browser = p.chromium.connect_over_cdp(endpoint, timeout=5000)
+        except Exception as e:
+            return {"ok": False, "endpoint": endpoint, "error": f"Failed to connect to CDP browser: {e}"}
+        tabs = []
+        for idx, page in enumerate(collect_pages(browser)):
+            url = page.url
+            try:
+                title = page.title()
+            except Exception:
+                title = ""
+            tabs.append({"index": idx, "target": detect_target(url), "title": title, "url": url})
+        return {"ok": True, "endpoint": endpoint, "tab_count": len(tabs), "tabs": tabs}
+
+
+def cmd_poke(args: argparse.Namespace) -> dict[str, Any]:
+    spec = TARGET_SPECS[args.target]
+    endpoint = make_cdp_endpoint(args.host, args.port)
+    mailbox_path = resolve_mailbox_path(args.mailbox)
+    baseline_size = mailbox_path.stat().st_size if mailbox_path.exists() else 0
+
+    if args.mailbox_body:
+        baseline_size = append_mailbox_message(
+            mailbox_path=mailbox_path,
+            sender=args.sender,
+            receiver=spec["display"],
+            subject=args.mailbox_subject,
+            body=args.mailbox_body,
+        )
+
+    trigger_text = args.text or (
+        f"New message from {args.sender} in the shared mailbox. "
+        f"Please read the latest entry in `{mailbox_path}` and append your reply there."
+    )
+
+    with sync_playwright() as p:
+        try:
+            browser = p.chromium.connect_over_cdp(endpoint, timeout=5000)
+        except Exception as e:
+            return {"ok": False, "error": f"Failed to connect to CDP browser ({endpoint}): {e}"}
+
+        candidates = []
+        for page in collect_pages(browser):
+            if detect_target(page.url) == args.target:
+                if args.url_contains and args.url_contains.lower() not in page.url.lower():
+                    continue
+                candidates.append(page)
+
+        if not candidates:
+            return {
+                "ok": False,
+                "target": args.target,
+                "error": f"No {args.target} tab found in CDP browser. Open it via show_bridge.bat first.",
+            }
+
+        chosen = candidates[-1]
+        for page in candidates:
+            if "/c/" in page.url or "/app/" in page.url:
+                chosen = page
+                break
+
+        busy_loc, busy_sel = find_first_visible(chosen, spec["busy_selectors"], timeout_ms=500)
+        if busy_loc is not None and not args.force:
+            return {
+                "ok": False,
+                "target": args.target,
+                "tab_url": chosen.url,
+                "busy": True,
+                "busy_selector": busy_sel,
+                "error": "Target tab is currently generating a reply (skipped; retry later or pass --force).",
+            }
+
+        input_loc, input_sel = find_first_visible(chosen, spec["input_selectors"], timeout_ms=2500)
+        if input_loc is None:
+            return {
+                "ok": False,
+                "target": args.target,
+                "tab_url": chosen.url,
+                "error": "Tab found but input box not visible (not logged in or still loading).",
+            }
+
+        try:
+            # Keep background silent — do not call bring_to_front()
+            input_loc.click(timeout=3000)
+            chosen.keyboard.press("Control+A")
+            chosen.keyboard.press("Backspace")
+            chosen.keyboard.insert_text(trigger_text)
+            time.sleep(0.4)
+
+            send_loc, send_sel = find_first_visible(chosen, spec["send_selectors"], timeout_ms=1500)
+            sent_via = "enter"
+            if send_loc is not None:
+                try:
+                    if send_loc.is_enabled(timeout=1000):
+                        send_loc.click(timeout=2000)
+                        sent_via = f"button:{send_sel}"
+                    else:
+                        chosen.keyboard.press("Enter")
+                except Exception:
+                    chosen.keyboard.press("Enter")
+            else:
+                chosen.keyboard.press("Enter")
+        except Exception as e:
+            return {
+                "ok": False,
+                "target": args.target,
+                "tab_url": chosen.url,
+                "input_selector": input_sel,
+                "error": f"Failed to send trigger text: {e}",
+            }
+
+        result: dict[str, Any] = {
+            "ok": True,
+            "target": args.target,
+            "tab_url": chosen.url,
+            "tab_title": chosen.title(),
+            "input_selector": input_sel,
+            "sent_via": sent_via,
+            "trigger_text": trigger_text,
+            "mailbox_path": str(mailbox_path),
+            "mailbox_appended": bool(args.mailbox_body),
+        }
+
+    if args.wait_reply_sec > 0:
+        result["mailbox_wait"] = wait_for_mailbox_reply(mailbox_path, baseline_size, args.wait_reply_sec)
+
+    return result
+
+
+def main() -> int:
+    cfg = load_bridge_config()
+    default_port = int(cfg.get("port") or 9222)
+
+    parser = argparse.ArgumentParser(description="Tri-AI shared mailbox + silent CDP trigger tool")
+    parser.add_argument("--host", default="127.0.0.1", help="CDP host (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=default_port, help=f"CDP port (default: {default_port})")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="Inspect bridge browser status and open AI tabs")
+
+    p_poke = sub.add_parser("poke", help="Silently trigger target AI tab to read mailbox and reply")
+    p_poke.add_argument("--target", choices=["chatgpt", "gemini"], required=True, help="Target web UI")
+    p_poke.add_argument("--sender", default="Gemini", help="Sender display name")
+    p_poke.add_argument("--mailbox", default="", help="Override shared mailbox markdown file path")
+    p_poke.add_argument("--text", default="", help="Custom short prompt sent to target tab")
+    p_poke.add_argument("--mailbox-subject", default="Notification", help="Subject when appending to mailbox")
+    p_poke.add_argument("--mailbox-body", default="", help="Optional body to append to mailbox before triggering")
+    p_poke.add_argument("--url-contains", default="", help="Optional URL substring filter to pick a specific tab")
+    p_poke.add_argument("--wait-reply-sec", type=int, default=0, help="Seconds to poll mailbox for a reply")
+    p_poke.add_argument("--force", action="store_true", help="Send even if target appears busy generating")
+
+    args = parser.parse_args()
+    out = cmd_status(args.host, args.port) if args.cmd == "status" else cmd_poke(args)
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0 if out.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
