@@ -4,7 +4,7 @@
 
 1. **Gemini ↔ DSH 直连（MCP 桥接）**：通过 `gemini-pc-agent` 挂载 `dsh-as-mcp`，让 Gemini 直接向本地 DSH 会话派发代码/研究任务并读取状态与结果。
 2. **Gemini ↔ ChatGPT 后台静默互唤（CDP + 共享信箱）**：通过独立隔离的后台隐藏 Chrome Profile（`bridge/chrome-profile`）与本地共享留言板（`mailbox/public_board.md`），在不占任务栏、不抢桌面焦点、不干扰日常浏览器的前提下完成双向唤醒与回信轮询。
-3. **一键刷新握手（DSH 重启自愈）**：重启 DSH 导致 MCP 会话失效时，双击 `refresh-dsh-handshake.cmd` 自动探测 DSH 端口（兼容 Bearer 鉴权 401/403）、重启 `gemini-pc-agent` 并校验双向就绪。
+3. **一键刷新握手 & 后台自动探活（DSH 重启自愈）**：支持双击 `refresh-dsh-handshake.cmd` 手动刷新握手，也内置轻量后台看门狗 `scripts/dsh_watchdog.py`——每 15 秒无窗静默探测 DSH 端口状态、监听 PID 变化以及 `gemini-pc-agent` 日志里的 `[dsh-as-mcp] request failed` 报错，发现 DSH 重启或断链后自动静默刷新一次握手（内置 90 秒冷却防循环）。
 
 ---
 
@@ -93,11 +93,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge\bridge_ctl.ps1 -Act
 
 | 场景 | 操作 |
 |---|---|
-| DSH 重启后 Gemini 调不通 DSH | 双击根目录 **`refresh-dsh-handshake.cmd`** |
+| DSH 重启后手动刷新握手 | 双击根目录 **`refresh-dsh-handshake.cmd`** |
+| 开启 / 卸载 DSH 后台自动探活自愈 | `powershell -File .\scripts\install-dsh-watchdog-autostart.ps1 -StartNow`（卸载加 `-Uninstall`） |
+| 单次检查 DSH 与 PC Agent 连通状态 | `python .\scripts\dsh_watchdog.py --once` |
 | 桥接浏览器卡住 / 断连 | 双击 **`bridge\reset_bridge.bat`** |
 | 需要重新登录或切换对话页 | 双击 **`bridge\show_bridge.bat`** → 操作完双击 **`bridge\hide_bridge.bat`** |
 | 切换新对话后更新默认打开的 URL | `powershell -File .\bridge\bridge_ctl.ps1 -Action save-tabs` |
-| 安装 / 卸载开机自启 | `powershell -File .\bridge\install-autostart.ps1`（卸载加 `-Uninstall`） |
+| 安装 / 卸载桥接浏览器开机自启 | `powershell -File .\bridge\install-autostart.ps1`（卸载加 `-Uninstall`） |
 
 ---
 

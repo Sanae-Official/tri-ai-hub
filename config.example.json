@@ -3,6 +3,8 @@
   "agent_start_mode": "tailscale",
   "agent_admin_url": "http://127.0.0.1:8768/",
   "dsh_mcp_url": "http://127.0.0.1:8790/mcp",
+  "dsh_watchdog_interval_sec": 15,
+  "dsh_watchdog_cooldown_sec": 90,
   "mailbox_path": "mailbox/public_board.md",
   "cdp_port": 9222
 }

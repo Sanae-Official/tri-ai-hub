@@ -1,6 +1,7 @@
 param(
     [string]$AgentDir = "",
     [switch]$InstallAutoStart,
+    [switch]$InstallDshWatchdog,
     [switch]$ApplyDshMcp
 )
 
@@ -84,6 +85,9 @@ if ($ApplyDshMcp) {
 
 if ($InstallAutoStart) {
     & (Join-Path $RepoRoot "bridge\install-autostart.ps1")
+    & (Join-Path $RepoRoot "scripts\install-dsh-watchdog-autostart.ps1") -StartNow
+} elseif ($InstallDshWatchdog) {
+    & (Join-Path $RepoRoot "scripts\install-dsh-watchdog-autostart.ps1") -StartNow
 }
 
 Write-Host ""
@@ -92,4 +96,5 @@ Write-Host "  1. Edit config.local.json -> set 'gemini_pc_agent_dir' to your gem
 Write-Host "  2. Run bridge\show_bridge.bat (or bridge\bridge_ctl.ps1 -Action start -Visible) to log in to ChatGPT & Gemini once."
 Write-Host "  3. Save your active conversation tabs: powershell -File bridge\bridge_ctl.ps1 -Action save-tabs"
 Write-Host "  4. Hide bridge browser to background: bridge\hide_bridge.bat"
-Write-Host "  5. Whenever DSH restarts, double-click refresh-dsh-handshake.cmd"
+Write-Host "  5. Enable DSH auto-reconnect watchdog (optional): powershell -File scripts\install-dsh-watchdog-autostart.ps1 -StartNow"
+Write-Host "  6. Manual handshake refresh anytime: double-click refresh-dsh-handshake.cmd"
