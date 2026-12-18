@@ -158,6 +158,98 @@ def cmd_status(host: str, port: int) -> dict[str, Any]:
         return {"ok": True, "endpoint": endpoint, "tab_count": len(tabs), "tabs": tabs}
 
 
+def cmd_check_idle(host: str, port: int) -> dict[str, Any]:
+    endpoint = make_cdp_endpoint(host, port)
+    with sync_playwright() as p:
+        try:
+            browser = p.chromium.connect_over_cdp(endpoint, timeout=5000)
+        except Exception as e:
+            return {"ok": False, "idle": True, "endpoint": endpoint, "error": f"Failed to connect to CDP browser: {e}"}
+
+        busy_tabs = []
+        checked = 0
+        for idx, page in enumerate(collect_pages(browser)):
+            target = detect_target(page.url)
+            if target not in TARGET_SPECS:
+                continue
+            checked += 1
+            busy_loc, busy_sel = find_first_visible(page, TARGET_SPECS[target]["busy_selectors"], timeout_ms=400)
+            if busy_loc is not None:
+                busy_tabs.append({"index": idx, "target": target, "url": page.url, "selector": busy_sel})
+
+        return {
+            "ok": True,
+            "idle": len(busy_tabs) == 0,
+            "checked_tabs": checked,
+            "busy_tabs": busy_tabs,
+        }
+
+
+def cmd_rotate(args: argparse.Namespace) -> dict[str, Any]:
+    endpoint = make_cdp_endpoint(args.host, args.port)
+    default_fresh = {
+        "chatgpt": "https://chatgpt.com/",
+        "gemini": "https://gemini.google.com/app",
+    }
+    targets = ["chatgpt", "gemini"] if args.target == "all" else [args.target]
+
+    with sync_playwright() as p:
+        try:
+            browser = p.chromium.connect_over_cdp(endpoint, timeout=5000)
+        except Exception as e:
+            return {"ok": False, "endpoint": endpoint, "error": f"Failed to connect to CDP browser: {e}"}
+
+        if not browser.contexts:
+            return {"ok": False, "endpoint": endpoint, "error": "No browser context available."}
+        ctx = browser.contexts[0]
+        old_pages = collect_pages(browser)
+
+        if not args.force:
+            busy_tabs = []
+            for page in old_pages:
+                t = detect_target(page.url)
+                if t in targets:
+                    busy_loc, busy_sel = find_first_visible(page, TARGET_SPECS[t]["busy_selectors"], timeout_ms=400)
+                    if busy_loc is not None:
+                        busy_tabs.append({"target": t, "url": page.url, "selector": busy_sel})
+            if busy_tabs:
+                return {
+                    "ok": False,
+                    "busy": True,
+                    "busy_tabs": busy_tabs,
+                    "error": "One or more target tabs are currently generating a reply (skipped; retry later or pass --force).",
+                }
+
+        opened = []
+        new_pages: list[Page] = []
+        for t in targets:
+            fresh_url = default_fresh[t]
+            new_page = ctx.new_page()
+            try:
+                new_page.goto(fresh_url, wait_until="domcontentloaded", timeout=20000)
+            except Exception:
+                pass
+            new_pages.append(new_page)
+            opened.append({"target": t, "url": new_page.url})
+
+        closed_count = 0
+        for page in old_pages:
+            t = detect_target(page.url)
+            if args.target == "all" or t in targets or t == "other":
+                try:
+                    page.close()
+                    closed_count += 1
+                except Exception:
+                    pass
+
+        return {
+            "ok": True,
+            "rotated_targets": targets,
+            "opened": opened,
+            "closed_old_tabs": closed_count,
+        }
+
+
 def cmd_poke(args: argparse.Namespace) -> dict[str, Any]:
     spec = TARGET_SPECS[args.target]
     endpoint = make_cdp_endpoint(args.host, args.port)
@@ -282,6 +374,11 @@ def main() -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="Inspect bridge browser status and open AI tabs")
+    sub.add_parser("check-idle", help="Check whether all open AI tabs are idle (not generating)")
+
+    p_rotate = sub.add_parser("rotate", help="Open fresh conversation tabs and close old tabs in place")
+    p_rotate.add_argument("--target", choices=["all", "chatgpt", "gemini"], default="all", help="Target tabs to rotate")
+    p_rotate.add_argument("--force", action="store_true", help="Rotate even if a target tab appears busy")
 
     p_poke = sub.add_parser("poke", help="Silently trigger target AI tab to read mailbox and reply")
     p_poke.add_argument("--target", choices=["chatgpt", "gemini"], required=True, help="Target web UI")
@@ -295,7 +392,14 @@ def main() -> int:
     p_poke.add_argument("--force", action="store_true", help="Send even if target appears busy generating")
 
     args = parser.parse_args()
-    out = cmd_status(args.host, args.port) if args.cmd == "status" else cmd_poke(args)
+    if args.cmd == "status":
+        out = cmd_status(args.host, args.port)
+    elif args.cmd == "check-idle":
+        out = cmd_check_idle(args.host, args.port)
+    elif args.cmd == "rotate":
+        out = cmd_rotate(args)
+    else:
+        out = cmd_poke(args)
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0 if out.get("ok") else 1
 

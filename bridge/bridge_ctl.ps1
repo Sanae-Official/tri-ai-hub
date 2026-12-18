@@ -1,7 +1,8 @@
 param(
-    [ValidateSet("start", "stop", "reset", "hide", "show", "status", "save-tabs")]
+    [ValidateSet("start", "stop", "reset", "rotate", "hide", "show", "status", "save-tabs")]
     [string]$Action = "status",
-    [switch]$Visible
+    [switch]$Visible,
+    [switch]$Force
 )
 
 $ErrorActionPreference = "Stop"
@@ -219,10 +220,49 @@ function Save-CurrentTabs {
     Write-Output "SAVED_TABS: $($urls -join ', ')"
 }
 
+function Rotate-Bridge([bool]$ForceVisible, [bool]$ForceRotate) {
+    $cfg = Load-Config
+    $port = [int]$cfg.port
+    $existing = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
+
+    if ($existing -and -not $ForceRotate) {
+        try {
+            $env:PYTHONIOENCODING = "utf-8"
+            $py = Get-PythonExe
+            $raw = & $py $PokePy check-idle
+            $obj = $raw | ConvertFrom-Json
+            if ($obj -and $obj.ok -and (-not $obj.idle)) {
+                Write-Output "ROTATE: skipped because a bridge conversation is currently generating a reply (pass -Force to override)."
+                return
+            }
+        } catch {
+            Write-Output "ROTATE: idle check warning ($_); proceeding with recycle."
+        }
+    }
+
+    $freshUrls = @()
+    if ($cfg.PSObject.Properties.Name -contains "fresh_urls" -and $cfg.fresh_urls -and @($cfg.fresh_urls).Count -gt 0) {
+        $freshUrls = @($cfg.fresh_urls)
+    } else {
+        $freshUrls = @("https://chatgpt.com/", "https://gemini.google.com/app")
+    }
+
+    if (Test-Path $ConfigPath) {
+        $cfg.urls = $freshUrls
+        $cfg | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 $ConfigPath
+    }
+
+    Stop-Bridge
+    Start-Bridge -ForceVisible $ForceVisible
+    Write-Output ("ROTATE: recycled old bridge Chrome and started fresh conversations (" + ($freshUrls -join ", ") + ").")
+    Get-BridgeStatus
+}
+
 switch ($Action) {
     "start"     { Start-Bridge -ForceVisible ([bool]$Visible); Get-BridgeStatus }
     "stop"      { Stop-Bridge }
     "reset"     { Stop-Bridge; Start-Bridge -ForceVisible ([bool]$Visible); Get-BridgeStatus }
+    "rotate"    { Rotate-Bridge -ForceVisible ([bool]$Visible) -ForceRotate ([bool]$Force) }
     "hide"      { [void](Set-BridgeVisibility -Show $false) }
     "show"      { [void](Set-BridgeVisibility -Show $true) }
     "status"    { Get-BridgeStatus }
