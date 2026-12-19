@@ -97,8 +97,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge\bridge_ctl.ps1 -Act
 | 开启 / 卸载 DSH 后台自动探活自愈 | `powershell -File .\scripts\install-dsh-watchdog-autostart.ps1 -StartNow`（卸载加 `-Uninstall`） |
 | 单次检查 DSH 与 PC Agent 连通状态 | `python .\scripts\dsh_watchdog.py --once` |
 | 桥接浏览器卡住 / 断连 | 双击 **`bridge\reset_bridge.bat`** |
-| 刷新桥接为全新对话并回收旧 Chrome 内存 | 双击 **`bridge\rotate_bridge.bat`**（或 `powershell -File .\bridge\bridge_ctl.ps1 -Action rotate`） |
-| 开启 / 卸载每 8 小时自动轮换新对话并回收内存 | `powershell -File .\bridge\install-rotate-task.ps1 -Hours 8 -RunNow`（卸载加 `-Uninstall`） |
+| 刷新桥接为全新对话并回收旧 Chrome 内存（手动换房间） | 双击 **`bridge\rotate_bridge.bat`**（或 `powershell -File .\bridge\bridge_ctl.ps1 -Action rotate`） |
+| 开启 / 卸载每 8 小时定时回收 Chrome 内存（保留当前对话不换房间） | `powershell -File .\bridge\install-rotate-task.ps1 -Hours 8 -RunNow`（如需强制换新对话加 `-FreshConversations`；卸载加 `-Uninstall`） |
 | 需要重新登录或切换对话页 | 双击 **`bridge\show_bridge.bat`** → 操作完双击 **`bridge\hide_bridge.bat`** |
 | 切换新对话后更新默认打开的 URL | `powershell -File .\bridge\bridge_ctl.ps1 -Action save-tabs` |
 | 安装 / 卸载桥接浏览器开机自启 | `powershell -File .\bridge\install-autostart.ps1`（卸载加 `-Uninstall`） |

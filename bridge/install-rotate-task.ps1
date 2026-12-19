@@ -1,5 +1,6 @@
 param(
     [int]$Hours = 0,
+    [switch]$FreshConversations,
     [switch]$Uninstall,
     [switch]$RunNow
 )
@@ -35,16 +36,17 @@ if ($Hours -le 0) {
     if ($Hours -le 0) { $Hours = 8 }
 }
 
-$taskCmd = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$BridgeCtl`" -Action rotate"
+$modeAction = if ($FreshConversations) { "rotate" } else { "recycle" }
+$taskCmd = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$BridgeCtl`" -Action $modeAction"
 schtasks.exe /Create /TN $TaskName /TR $taskCmd /SC HOURLY /MO $Hours /F | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to create scheduled task $TaskName (exit code $LASTEXITCODE)."
 }
 
-Write-Output "Installed scheduled task: $TaskName (every $Hours hour(s))"
+Write-Output "Installed scheduled task: $TaskName (every $Hours hour(s), action=$modeAction)"
 Write-Output "Command: $taskCmd"
 
 if ($RunNow) {
-    Write-Output "Running initial conversation rotation now..."
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $BridgeCtl -Action rotate
+    Write-Output "Running initial bridge $modeAction now..."
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $BridgeCtl -Action $modeAction
 }

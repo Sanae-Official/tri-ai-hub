@@ -1,5 +1,5 @@
 param(
-    [ValidateSet("start", "stop", "reset", "rotate", "hide", "show", "status", "save-tabs")]
+    [ValidateSet("start", "stop", "reset", "recycle", "rotate", "hide", "show", "status", "save-tabs")]
     [string]$Action = "status",
     [switch]$Visible,
     [switch]$Force
@@ -220,6 +220,54 @@ function Save-CurrentTabs {
     Write-Output "SAVED_TABS: $($urls -join ', ')"
 }
 
+function Recycle-Bridge([bool]$ForceVisible, [bool]$ForceRecycle) {
+    $cfg = Load-Config
+    $port = [int]$cfg.port
+    $existing = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
+
+    if ($existing -and -not $ForceRecycle) {
+        try {
+            $env:PYTHONIOENCODING = "utf-8"
+            $py = Get-PythonExe
+            $raw = & $py $PokePy check-idle
+            $obj = $raw | ConvertFrom-Json
+            if ($obj -and $obj.ok -and (-not $obj.idle)) {
+                Write-Output "RECYCLE: skipped because a bridge conversation is currently generating a reply (pass -Force to override)."
+                return
+            }
+        } catch {
+            Write-Output "RECYCLE: idle check warning ($_); proceeding with recycle."
+        }
+    }
+
+    # Only persist specific conversation URLs (/c/... or /app/<id>); never overwrite locked sessions with generic homepages
+    if ($existing -and (Test-Path $ConfigPath)) {
+        try {
+            $env:PYTHONIOENCODING = "utf-8"
+            $py = Get-PythonExe
+            $stRaw = & $py $PokePy status
+            $stObj = $stRaw | ConvertFrom-Json
+            if ($stObj -and $stObj.ok -and $stObj.tabs) {
+                $specific = @()
+                foreach ($t in $stObj.tabs) {
+                    if (($t.target -eq "chatgpt" -and $t.url -match "/c/") -or ($t.target -eq "gemini" -and $t.url -match "/app/[^/?#]+")) {
+                        $specific += $t.url
+                    }
+                }
+                if ($specific.Count -ge 2) {
+                    $cfg.urls = $specific
+                    $cfg | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 $ConfigPath
+                }
+            }
+        } catch {}
+    }
+
+    Stop-Bridge
+    Start-Bridge -ForceVisible $ForceVisible
+    Write-Output "RECYCLE: recycled bridge Chrome memory while preserving existing conversation URLs."
+    Get-BridgeStatus
+}
+
 function Rotate-Bridge([bool]$ForceVisible, [bool]$ForceRotate) {
     $cfg = Load-Config
     $port = [int]$cfg.port
@@ -262,6 +310,7 @@ switch ($Action) {
     "start"     { Start-Bridge -ForceVisible ([bool]$Visible); Get-BridgeStatus }
     "stop"      { Stop-Bridge }
     "reset"     { Stop-Bridge; Start-Bridge -ForceVisible ([bool]$Visible); Get-BridgeStatus }
+    "recycle"   { Recycle-Bridge -ForceVisible ([bool]$Visible) -ForceRecycle ([bool]$Force) }
     "rotate"    { Rotate-Bridge -ForceVisible ([bool]$Visible) -ForceRotate ([bool]$Force) }
     "hide"      { [void](Set-BridgeVisibility -Show $false) }
     "show"      { [void](Set-BridgeVisibility -Show $true) }
