@@ -158,6 +158,21 @@ def scan_agent_log_for_dsh_error(err_log: Path, last_offset: int) -> tuple[bool,
         return False, last_offset
 
 
+def agent_log_activity(agent_dir: Path) -> int:
+    """Total byte size of the agent logs.
+
+    Used as a cheap liveness signal: while the agent keeps writing, a restart
+    would very likely cut an in-flight Gemini <-> DSH MCP call in half.
+    """
+    total = 0
+    for name in ("server.log", "server.err.log"):
+        try:
+            total += (agent_dir / "logs" / name).stat().st_size
+        except OSError:
+            pass
+    return total
+
+
 def refresh_agent_handshake(agent_dir: Path, start_mode: str, admin_url: str) -> tuple[bool, str]:
     start_ps1 = agent_dir / "start.ps1"
     if not start_ps1.is_file():
@@ -197,6 +212,18 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Tri-AI Hub DSH <-> PC Agent Auto-Reconnect Watchdog")
     parser.add_argument("--interval", type=float, default=None, help="Polling interval in seconds (default: 15)")
     parser.add_argument("--cooldown", type=float, default=None, help="Minimum seconds between refreshes (default: 90)")
+    parser.add_argument(
+        "--quiet-sec",
+        type=float,
+        default=None,
+        help="Only restart the agent after its logs have been idle this long (default: 20, 0 disables)",
+    )
+    parser.add_argument(
+        "--max-defer-sec",
+        type=float,
+        default=None,
+        help="Stop deferring and restart anyway after this many seconds (default: 300)",
+    )
     parser.add_argument("--once", action="store_true", help="Run a single status probe and exit")
     return parser.parse_args()
 
@@ -210,8 +237,14 @@ def main() -> int:
     dsh_url = str(os.environ.get("DSH_AS_MCP_URL") or cfg.get("dsh_mcp_url") or "http://127.0.0.1:8790/mcp")
     interval = float(args.interval if args.interval is not None else cfg.get("dsh_watchdog_interval_sec", 15))
     cooldown = float(args.cooldown if args.cooldown is not None else cfg.get("dsh_watchdog_cooldown_sec", 90))
+    quiet_sec = float(args.quiet_sec if args.quiet_sec is not None else cfg.get("dsh_watchdog_quiet_sec", 20))
+    max_defer = float(
+        args.max_defer_sec if args.max_defer_sec is not None else cfg.get("dsh_watchdog_max_defer_sec", 300)
+    )
     interval = max(5.0, interval)
     cooldown = max(20.0, cooldown)
+    quiet_sec = max(0.0, quiet_sec)
+    max_defer = max(quiet_sec, max_defer)
 
     parsed_dsh = urlparse(dsh_url)
     dsh_port = parsed_dsh.port or (443 if parsed_dsh.scheme == "https" else 80)
@@ -229,6 +262,7 @@ def main() -> int:
             "agent_dir": str(agent_dir),
             "agent_online": ag_ok,
             "agent_info": ag_info,
+            "agent_log_bytes": agent_log_activity(agent_dir),
         }
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0 if (dsh_ok and ag_ok) else 1
@@ -240,19 +274,27 @@ def main() -> int:
     try:
         log(
             f"dsh_watchdog started (dsh={dsh_url}, port={dsh_port}, "
-            f"interval={interval:.0f}s, cooldown={cooldown:.0f}s, mode={start_mode})"
+            f"interval={interval:.0f}s, cooldown={cooldown:.0f}s, quiet={quiet_sec:.0f}s, mode={start_mode})"
         )
         prev_online, dsh_info = probe_dsh(dsh_url, timeout_sec=3.0)
         prev_pid = get_listening_pid_for_port(dsh_port) if prev_online else None
         log_offset = err_log.stat().st_size if err_log.is_file() else 0
+        prev_activity = agent_log_activity(agent_dir)
+        last_activity_ts = time.time()
         last_refresh_ts = 0.0
         log(f"initial state: dsh_online={prev_online} ({dsh_info}), dsh_pid={prev_pid}")
+        pending_reason: str | None = None
+        pending_since = 0.0
 
         while True:
             time.sleep(interval)
             cur_online, cur_info = probe_dsh(dsh_url, timeout_sec=3.0)
             cur_pid = get_listening_pid_for_port(dsh_port) if cur_online else None
             dsh_err_hit, log_offset = scan_agent_log_for_dsh_error(err_log, log_offset)
+            cur_activity = agent_log_activity(agent_dir)
+            if cur_activity != prev_activity:
+                prev_activity = cur_activity
+                last_activity_ts = time.time()
 
             reason = None
             if not prev_online and cur_online:
@@ -265,15 +307,34 @@ def main() -> int:
             if prev_online and not cur_online:
                 log(f"DSH went offline ({cur_info}); waiting for recovery")
 
-            if reason:
+            if reason and pending_reason is None:
+                pending_reason, pending_since = reason, time.time()
+                log(f"handshake refresh requested: {reason}")
+
+            if pending_reason is not None:
                 now = time.time()
+                idle_for = now - last_activity_ts
+                waited = now - pending_since
                 elapsed = now - last_refresh_ts
                 if elapsed < cooldown:
-                    log(f"skipping refresh ({reason}) due to cooldown ({elapsed:.0f}s < {cooldown:.0f}s)")
+                    log(f"dropping refresh ({pending_reason}) due to cooldown ({elapsed:.0f}s < {cooldown:.0f}s)")
+                    pending_reason = None
+                elif quiet_sec > 0 and idle_for < quiet_sec and waited < max_defer:
+                    # The agent is still writing logs, so a Gemini <-> DSH call is
+                    # probably in flight; restarting now would cut it in half.
+                    log(
+                        f"deferring refresh ({pending_reason}): agent logs active {idle_for:.0f}s ago, "
+                        f"quiet window {quiet_sec:.0f}s, deferred {waited:.0f}s/{max_defer:.0f}s"
+                    )
                 else:
-                    log(f"triggering silent handshake refresh: {reason}")
+                    if quiet_sec > 0 and idle_for < quiet_sec:
+                        log(f"defer budget exhausted after {waited:.0f}s; refreshing anyway ({pending_reason})")
+                    log(f"triggering silent handshake refresh: {pending_reason}")
                     ok, msg = refresh_agent_handshake(agent_dir, start_mode, admin_url)
+                    pending_reason = None
                     last_refresh_ts = time.time()
+                    last_activity_ts = time.time()
+                    prev_activity = agent_log_activity(agent_dir)
                     if err_log.is_file():
                         log_offset = err_log.stat().st_size
                     log(f"refresh result: {'OK' if ok else 'FAIL'} - {msg}")

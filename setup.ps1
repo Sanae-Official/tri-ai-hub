@@ -1,5 +1,6 @@
 param(
     [string]$AgentDir = "",
+    [string]$DshMcpScript = "",
     [switch]$InstallAutoStart,
     [switch]$InstallDshWatchdog,
     [switch]$ApplyDshMcp
@@ -21,9 +22,17 @@ Write-Host "  Tri-AI Hub One-Click Setup" -ForegroundColor Cyan
 Write-Host "==============================================" -ForegroundColor Cyan
 
 # 1. Create Python venv and install Playwright
+$pyCmd = Get-Command python -ErrorAction SilentlyContinue
+if (-not $pyCmd) {
+    throw "python.exe not found in PATH. Install Python 3.10+ first (e.g. winget install Python.Python.3.12), then reopen the terminal."
+}
+
 if (-not (Test-Path $VenvPy)) {
     Write-Host "[1/4] Creating Python virtual environment (.venv)..."
-    python -m venv $VenvDir
+    & $pyCmd.Source -m venv $VenvDir
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $VenvPy)) {
+        throw "Failed to create .venv (exit code $LASTEXITCODE)."
+    }
 } else {
     Write-Host "[1/4] .venv already exists, skipping creation."
 }
@@ -31,6 +40,9 @@ if (-not (Test-Path $VenvPy)) {
 Write-Host "      Installing Python requirements (playwright)..."
 & $VenvPy -m pip install --upgrade pip -q
 & $VenvPy -m pip install -r (Join-Path $RepoRoot "requirements.txt") -q
+if ($LASTEXITCODE -ne 0) {
+    throw "pip install failed (exit code $LASTEXITCODE). Check your network / proxy settings, then re-run setup.ps1."
+}
 
 # 2. Generate local configs from templates (never overwrite existing personal configs)
 Write-Host "[2/4] Preparing local config files..."
@@ -77,10 +89,12 @@ if (-not (Test-Path $MailboxFile)) {
 # 4. Generate DSH MCP config & optional autostart
 Write-Host "[4/4] Generating DSH MCP config..."
 $dshScript = Join-Path $RepoRoot "dsh-mcp\configure-dsh-mcp.ps1"
+$dshArgs = @{ AgentDir = $AgentDir }
+if ($DshMcpScript) { $dshArgs["DshMcpScript"] = $DshMcpScript }
 if ($ApplyDshMcp) {
-    & $dshScript -AgentDir $AgentDir -ApplyToAgent
+    & $dshScript @dshArgs -ApplyToAgent
 } else {
-    & $dshScript -AgentDir $AgentDir
+    & $dshScript @dshArgs
 }
 
 if ($InstallAutoStart) {
