@@ -710,20 +710,32 @@ def main() -> int:
     cfg = load_bridge_config()
     default_port = int(cfg.get("port") or 9222)
 
-    parser = argparse.ArgumentParser(description="Tri-AI shared mailbox + silent CDP trigger tool")
+    # 全局选项（--host/--port）必须写在子命令前面，否则 argparse 会当成子命令的参数报
+    # "unrecognized arguments"。用 parents 让每个子命令也接受一份，两种写法都能用。
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--host", default=argparse.SUPPRESS, help="CDP host (default: 127.0.0.1)")
+    common.add_argument("--port", type=int, default=argparse.SUPPRESS,
+                        help=f"CDP port (default: {default_port})")
+
+    parser = argparse.ArgumentParser(
+        description="Tri-AI shared mailbox + silent CDP trigger tool",
+        epilog="--host/--port 可以放在子命令前面，也可以放在子命令后面。",
+    )
     parser.add_argument("--host", default="127.0.0.1", help="CDP host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=default_port, help=f"CDP port (default: {default_port})")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("status", help="Inspect bridge browser status and open AI tabs")
-    sub.add_parser("check-idle", help="Check whether all open AI tabs are idle (not generating)")
-    sub.add_parser("close", help="Gracefully close the bridge browser over CDP")
+    sub.add_parser("status", parents=[common], help="Inspect bridge browser status and open AI tabs")
+    sub.add_parser("check-idle", parents=[common], help="Check whether all open AI tabs are idle (not generating)")
+    sub.add_parser("close", parents=[common], help="Gracefully close the bridge browser over CDP")
 
-    p_rotate = sub.add_parser("rotate", help="Open fresh conversation tabs and close old tabs in place")
+    p_rotate = sub.add_parser("rotate", parents=[common],
+                              help="Open fresh conversation tabs and close old tabs in place")
     p_rotate.add_argument("--target", choices=["all", "chatgpt", "gemini"], default="all", help="Target tabs to rotate")
     p_rotate.add_argument("--force", action="store_true", help="Rotate even if a target tab appears busy")
 
-    p_poke = sub.add_parser("poke", help="Silently trigger target AI tab to read mailbox and reply")
+    p_poke = sub.add_parser("poke", parents=[common],
+                            help="Silently trigger target AI tab to read mailbox and reply")
     p_poke.add_argument("--target", choices=["chatgpt", "gemini"], required=True, help="Target web UI")
     p_poke.add_argument("--sender", default="Gemini", help="Sender display name")
     p_poke.add_argument("--mailbox", default="", help="Override shared mailbox markdown file path")
@@ -750,6 +762,11 @@ def main() -> int:
     p_poke.add_argument("--force", action="store_true", help="Send even if target appears busy generating")
 
     args = parser.parse_args()
+    # 子命令里没写 --host/--port 时，回落到顶层解析出来的值
+    if not hasattr(args, "host"):
+        args.host = parser.get_default("host")
+    if not hasattr(args, "port"):
+        args.port = parser.get_default("port")
     if args.cmd == "status":
         out = cmd_status(args.host, args.port)
     elif args.cmd == "check-idle":

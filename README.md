@@ -88,6 +88,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge\bridge_ctl.ps1 -Act
   --wait-reply-sec 60
 ```
 
+> `--host` / `--port` 放在子命令前面或后面都可以（`poke.py poke --port 9333 ...` 和
+> `poke.py --port 9333 poke ...` 等价）；不写时读 `bridge/bridge_config.json` 的 `port`。
+
 ### 回信从哪来（很重要）
 
 网页版 ≠ API，两家能做的事不一样：
