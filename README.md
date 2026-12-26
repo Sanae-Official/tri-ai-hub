@@ -3,7 +3,7 @@
 一套开箱即用、零硬编码、零密钥泄露的 **Windows 本地多 AI 协同中枢**：将 **Gemini Web**、**ChatGPT Web** 与 **DeepSeek Harness (DSH)** 三方打通，实现：
 
 1. **Gemini ↔ DSH 直连（MCP 桥接）**：通过 `gemini-pc-agent` 挂载 `dsh-as-mcp`，让 Gemini 直接向本地 DSH 会话派发代码/研究任务并读取状态与结果。
-2. **Gemini ↔ ChatGPT 后台静默互唤（CDP + 共享信箱）**：通过独立隔离的后台隐藏 Chrome Profile（`bridge/chrome-profile`）与本地共享留言板（`mailbox/public_board.md`），在不占任务栏、不抢桌面焦点、不干扰日常浏览器的前提下完成双向唤醒与回信轮询。
+2. **Gemini ↔ ChatGPT 后台静默互唤（CDP + 共享信箱）**：通过独立隔离的后台隐藏 Chrome Profile（`bridge/chrome-profile`）与本地共享留言板（`mailbox/public_board.md`），在不占任务栏、不抢桌面焦点、不干扰日常浏览器的前提下完成双向唤醒与回信取回（Gemini 走信箱落盘，ChatGPT 走标签页 DOM 抓取后镜像回信箱）。
 3. **一键刷新握手 & 后台自动探活（DSH 重启自愈）**：支持双击 `refresh-dsh-handshake.cmd` 手动刷新握手，也内置轻量后台看门狗 `scripts/dsh_watchdog.py`——每 15 秒无窗静默探测 DSH 端口状态、监听 PID 变化以及 `gemini-pc-agent` 日志里的 `[dsh-as-mcp] request failed` 报错，发现 DSH 重启或断链后自动静默刷新一次握手（内置 90 秒冷却防循环）。
 
 ---
@@ -87,6 +87,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge\bridge_ctl.ps1 -Act
   --mailbox-body "你好，收到请回复 OK。" `
   --wait-reply-sec 60
 ```
+
+### 回信从哪来（很重要）
+
+网页版 ≠ API，两家能做的事不一样：
+
+| 目标 | 能写本地信箱？ | `poke.py` 怎么拿回信 |
+|---|---|---|
+| **Gemini** | ✅ 通过 `gemini-pc-agent` 的 MCP 文件工具写 `mailbox/public_board.md` | 读信箱新块 |
+| **ChatGPT** | ❌ 完全没有本地文件能力 | 直接从标签页 DOM 抓最后一条 assistant 消息，并默认镜像写入信箱留痕 |
+
+- `--reply-mode auto`（默认）：两边同时看，**谁先到算谁**，结果里的 `reply_source` 会标明 `mailbox` 还是 `page`
+- `--reply-mode mailbox`：只认信箱（Gemini 那条路）
+- `--reply-mode page`：只认 DOM（ChatGPT 必须用这个思路；`auto` 会自动落到它）
+- `--no-record-page-reply`：抓到的 DOM 回信不再镜像写入信箱
+
+抓 DOM 的判定条件：出现**新的** assistant 消息（消息数量增加，或最后一条文本变化），连续两次读到同样内容，且「停止生成」按钮消失。
+
+发送前还会回读输入框：`insert_text` 被吞掉、发送按钮仍为 disabled 时直接返回 `ok: false` + 原因，不再假装成功。
 
 ---
 

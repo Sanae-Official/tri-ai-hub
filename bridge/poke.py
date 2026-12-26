@@ -35,6 +35,13 @@ TARGET_SPECS: dict[str, dict[str, Any]] = {
             'button[aria-label*="Stop" i]',
             'button[aria-label*="停止"]',
         ],
+        # ChatGPT can never write the mailbox (no local file tool), so the last
+        # assistant turn is read straight from the DOM.
+        "reply_selectors": [
+            'div[data-message-author-role="assistant"]',
+            '[data-testid="conversation-turn-assistant"]',
+            'div.markdown.prose',
+        ],
     },
     "gemini": {
         "display": "Gemini",
@@ -52,6 +59,11 @@ TARGET_SPECS: dict[str, dict[str, Any]] = {
         "busy_selectors": [
             'button[aria-label*="Stop" i]',
             'button[aria-label*="停止"]',
+        ],
+        "reply_selectors": [
+            "model-response message-content",
+            "model-response",
+            ".model-response-text",
         ],
     },
 }
@@ -104,6 +116,20 @@ def find_first_visible(page: Page, selectors: list[str], timeout_ms: int = 1500)
     return None, None
 
 
+def read_editor_text(loc) -> str:
+    """Text currently sitting in a chat composer (contenteditable div or textarea)."""
+    try:
+        text = (loc.inner_text(timeout=800) or "").strip()
+    except Exception:
+        text = ""
+    if text:
+        return text
+    try:
+        return (loc.input_value(timeout=800) or "").strip()
+    except Exception:
+        return ""
+
+
 def append_mailbox_message(mailbox_path: Path, sender: str, receiver: str, subject: str, body: str) -> int:
     mailbox_path.parent.mkdir(parents=True, exist_ok=True)
     now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -121,6 +147,8 @@ def append_mailbox_message(mailbox_path: Path, sender: str, receiver: str, subje
 
 BLOCK_SEPARATOR = "\n---\n"
 BLOCK_HEADER_RE = re.compile(r"^###\s*\[[^\]]*\]\s*\S.*->", re.MULTILINE)
+REPLY_POLL_SEC = 2.0
+PAGE_SETTLE_POLLS = 2
 
 
 def split_mailbox_blocks(text: str) -> list[str]:
@@ -134,32 +162,170 @@ def is_complete_message_block(block: str) -> bool:
     return bool(BLOCK_HEADER_RE.search(block)) and "**Message**" in block
 
 
-def wait_for_mailbox_reply(mailbox_path: Path, baseline_size: int, timeout_sec: int, poll_sec: float = 2.0) -> dict[str, Any]:
-    """Poll for a complete message block appended after ``baseline_size``.
+def poll_mailbox_once(mailbox_path: Path, baseline_size: int) -> dict[str, Any] | None:
+    """Return the newest complete block appended after ``baseline_size``, else None.
 
     Raw byte growth alone is a poor signal: any writer (or a half-flushed
     append) can trip it, and a multi-byte UTF-8 character split across the
-    baseline offset decodes to garbage. So we only report a reply once a full
-    block (``### [ts] A -> B | subject`` + ``- **Message**: ...``) is visible.
+    baseline offset decodes to garbage. So a block only counts once its header
+    and its ``- **Message**:`` line are both visible.
     """
+    try:
+        cur_size = mailbox_path.stat().st_size
+    except OSError:
+        return None
+    if cur_size == baseline_size:
+        return None
+    raw = mailbox_path.read_bytes()
+    if cur_size > baseline_size:
+        new_text = raw[baseline_size:].decode("utf-8", errors="replace")
+    else:
+        # Mailbox was truncated or rewritten; fall back to the whole file.
+        new_text = raw.decode("utf-8", errors="replace")
+    for block in reversed(split_mailbox_blocks(new_text)):
+        if is_complete_message_block(block):
+            return {"received": True, "reply_text": block, "new_size": cur_size}
+    return None
+
+
+def wait_for_mailbox_reply(mailbox_path: Path, baseline_size: int, timeout_sec: int, poll_sec: float = REPLY_POLL_SEC) -> dict[str, Any]:
+    """Poll the mailbox until a complete new block shows up or the deadline passes."""
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
-        if mailbox_path.exists():
-            cur_size = mailbox_path.stat().st_size
-            if cur_size != baseline_size:
-                raw = mailbox_path.read_bytes()
-                if cur_size > baseline_size:
-                    new_text = raw[baseline_size:].decode("utf-8", errors="replace")
-                else:
-                    # Mailbox was truncated or rewritten; fall back to the whole file.
-                    new_text = raw.decode("utf-8", errors="replace")
-                for block in reversed(split_mailbox_blocks(new_text)):
-                    if is_complete_message_block(block):
-                        return {"received": True, "reply_text": block, "new_size": cur_size}
+        hit = poll_mailbox_once(mailbox_path, baseline_size)
+        if hit is not None:
+            return hit
         time.sleep(poll_sec)
     return {
         "received": False,
         "reply_text": "",
+        "new_size": mailbox_path.stat().st_size if mailbox_path.exists() else 0,
+    }
+
+
+def append_captured_reply(mailbox_path: Path, sender: str, receiver: str, subject: str, body: str) -> int:
+    """Mirror a DOM-captured reply into the mailbox so the board stays the record.
+
+    The body is blockquoted line by line: a reply that happens to contain a
+    bare ``---`` line must not split the block into two.
+    """
+    mailbox_path.parent.mkdir(parents=True, exist_ok=True)
+    now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+    quoted = "\n".join(f"    > {line}" if line.strip() else "    >" for line in body.splitlines())
+    block = (
+        f"\n\n---\n\n"
+        f"### [{now_str}] {sender} -> {receiver} | {subject}\n"
+        f"- **Status**: `CAPTURED_FROM_PAGE`\n"
+        f"- **Message**:\n"
+        f"{quoted}\n"
+        f"- **Mailbox**: `{mailbox_path}`\n"
+    )
+    with mailbox_path.open("a", encoding="utf-8") as f:
+        f.write(block)
+    return mailbox_path.stat().st_size
+
+
+def read_reply_state(page: Page, target: str) -> tuple[int, str]:
+    """Return ``(number_of_assistant_messages, text_of_the_last_one)`` for a tab."""
+    for sel in TARGET_SPECS[target].get("reply_selectors", []):
+        try:
+            loc = page.locator(sel)
+            count = loc.count()
+            if count == 0:
+                continue
+            text = (loc.nth(count - 1).inner_text(timeout=800) or "").strip()
+            return count, text
+        except Exception:
+            continue
+    return 0, ""
+
+
+def wait_for_reply(
+    page: Page | None,
+    mailbox_path: Path,
+    baseline_size: int,
+    baseline_count: int,
+    baseline_text: str,
+    target: str,
+    timeout_sec: int,
+    mode: str = "auto",
+    record_page_reply: bool = True,
+    poll_sec: float = REPLY_POLL_SEC,
+) -> dict[str, Any]:
+    """Wait for the answer of a poked tab, from whichever source produces it first.
+
+    Two independent sources are watched:
+
+    * ``mailbox`` — the target appended a block to the shared board. Only a
+      side that owns a local file tool can do this (Gemini, via
+      gemini-pc-agent's MCP filesystem tools).
+    * ``page``    — the target produced a new assistant turn in its own tab.
+      This is the only path that works for ChatGPT, which has no local file
+      tool at all, and it doubles as a fallback when the target forgot to
+      write to the board.
+
+    ``mode="auto"`` reports whichever source fires first, in ``reply_source``.
+    """
+    deadline = time.time() + max(0, int(timeout_sec))
+    last_seen: str | None = None
+    stable = 0
+
+    while True:
+        if mode in ("auto", "mailbox"):
+            hit = poll_mailbox_once(mailbox_path, baseline_size)
+            if hit is not None:
+                hit["reply_source"] = "mailbox"
+                return hit
+
+        if page is not None and mode in ("auto", "page"):
+            try:
+                count, text = read_reply_state(page, target)
+            except Exception:
+                count, text = baseline_count, ""
+            # A new turn raises the message count; some UIs instead rewrite the
+            # last node in place, so text change alone also counts.
+            changed = count > baseline_count or bool(text and text != baseline_text)
+            if changed and text:
+                if text == last_seen:
+                    stable += 1
+                else:
+                    last_seen, stable = text, 1
+                if stable >= PAGE_SETTLE_POLLS:
+                    busy = None
+                    try:
+                        busy, _ = find_first_visible(page, TARGET_SPECS[target]["busy_selectors"], timeout_ms=200)
+                    except Exception:
+                        busy = None
+                    if busy is None:
+                        out: dict[str, Any] = {
+                            "received": True,
+                            "reply_text": text,
+                            "reply_source": "page",
+                            "page_messages": count,
+                        }
+                        if record_page_reply:
+                            try:
+                                out["mailbox_mirror_size"] = append_captured_reply(
+                                    mailbox_path,
+                                    sender=TARGET_SPECS[target]["display"],
+                                    receiver="shared board",
+                                    subject="page-capture",
+                                    body=text,
+                                )
+                            except Exception as e:
+                                out["mirror_error"] = str(e)
+                        return out
+
+        if time.time() >= deadline:
+            break
+        time.sleep(poll_sec)
+
+    return {
+        "received": False,
+        "reply_text": "",
+        "reply_source": "",
+        "page_messages": baseline_count,
+        "last_page_text": last_seen or "",
         "new_size": mailbox_path.stat().st_size if mailbox_path.exists() else 0,
     }
 
@@ -310,6 +476,8 @@ def cmd_poke(args: argparse.Namespace) -> dict[str, Any]:
     endpoint = make_cdp_endpoint(args.host, args.port)
     mailbox_path = resolve_mailbox_path(args.mailbox)
     baseline_size = mailbox_path.stat().st_size if mailbox_path.exists() else 0
+    reply_mode = getattr(args, "reply_mode", "auto")
+    record_page_reply = not getattr(args, "no_record_page_reply", False)
 
     if args.mailbox_body:
         baseline_size = append_mailbox_message(
@@ -320,10 +488,18 @@ def cmd_poke(args: argparse.Namespace) -> dict[str, Any]:
             body=args.mailbox_body,
         )
 
-    trigger_text = args.text or (
-        f"New message from {args.sender} in the shared mailbox. "
-        f"Please read the latest entry in `{mailbox_path}` and append your reply there."
-    )
+    if args.text:
+        trigger_text = args.text
+    elif reply_mode == "page":
+        trigger_text = (
+            f"New message from {args.sender} in the shared mailbox. "
+            f"Please read the latest entry in `{mailbox_path}` and answer it here in this chat."
+        )
+    else:
+        trigger_text = (
+            f"New message from {args.sender} in the shared mailbox. "
+            f"Please read the latest entry in `{mailbox_path}` and append your reply there."
+        )
 
     with sync_playwright() as p:
         try:
@@ -371,6 +547,9 @@ def cmd_poke(args: argparse.Namespace) -> dict[str, Any]:
                 "error": "Tab found but input box not visible (not logged in or still loading).",
             }
 
+        # Snapshot the conversation before sending so a new turn is detectable.
+        baseline_count, baseline_text = read_reply_state(chosen, args.target)
+
         try:
             # Keep background silent — do not call bring_to_front()
             input_loc.click(timeout=3000)
@@ -378,6 +557,19 @@ def cmd_poke(args: argparse.Namespace) -> dict[str, Any]:
             chosen.keyboard.press("Backspace")
             chosen.keyboard.insert_text(trigger_text)
             time.sleep(0.4)
+
+            # Read back before sending: ProseMirror/quill occasionally swallow
+            # Input.insertText, and a disabled send button means the previous
+            # turn is still streaming. Either way the poke would silently no-op.
+            typed = read_editor_text(input_loc)
+            if not typed:
+                return {
+                    "ok": False,
+                    "target": args.target,
+                    "tab_url": chosen.url,
+                    "input_selector": input_sel,
+                    "error": "Trigger text did not land in the input box (insert_text swallowed); nothing was sent.",
+                }
 
             send_loc, send_sel = find_first_visible(chosen, spec["send_selectors"], timeout_ms=1500)
             sent_via = "enter"
@@ -387,7 +579,20 @@ def cmd_poke(args: argparse.Namespace) -> dict[str, Any]:
                         send_loc.click(timeout=2000)
                         sent_via = f"button:{send_sel}"
                     else:
+                        # Button stays disabled while a turn streams; Enter is the
+                        # only other lever, so try it and verify the composer.
                         chosen.keyboard.press("Enter")
+                        time.sleep(0.6)
+                        if read_editor_text(input_loc):
+                            return {
+                                "ok": False,
+                                "target": args.target,
+                                "tab_url": chosen.url,
+                                "input_selector": input_sel,
+                                "send_selector": send_sel,
+                                "error": "Send button stayed disabled and Enter did not submit; nothing was sent.",
+                            }
+                        sent_via = "enter:send-button-disabled"
                 except Exception:
                     chosen.keyboard.press("Enter")
             else:
@@ -411,10 +616,24 @@ def cmd_poke(args: argparse.Namespace) -> dict[str, Any]:
             "trigger_text": trigger_text,
             "mailbox_path": str(mailbox_path),
             "mailbox_appended": bool(args.mailbox_body),
+            "reply_mode": reply_mode,
         }
 
-    if args.wait_reply_sec > 0:
-        result["mailbox_wait"] = wait_for_mailbox_reply(mailbox_path, baseline_size, args.wait_reply_sec)
+        if args.wait_reply_sec > 0:
+            wait = wait_for_reply(
+                page=chosen,
+                mailbox_path=mailbox_path,
+                baseline_size=baseline_size,
+                baseline_count=baseline_count,
+                baseline_text=baseline_text,
+                target=args.target,
+                timeout_sec=args.wait_reply_sec,
+                mode=reply_mode,
+                record_page_reply=record_page_reply,
+            )
+            # Keep the old key for scripts that already read it.
+            result["mailbox_wait"] = wait
+            result["reply"] = wait
 
     return result
 
@@ -444,7 +663,22 @@ def main() -> int:
     p_poke.add_argument("--mailbox-subject", default="Notification", help="Subject when appending to mailbox")
     p_poke.add_argument("--mailbox-body", default="", help="Optional body to append to mailbox before triggering")
     p_poke.add_argument("--url-contains", default="", help="Optional URL substring filter to pick a specific tab")
-    p_poke.add_argument("--wait-reply-sec", type=int, default=0, help="Seconds to poll mailbox for a reply")
+    p_poke.add_argument("--wait-reply-sec", type=int, default=0, help="Seconds to wait for the target's answer")
+    p_poke.add_argument(
+        "--reply-mode",
+        choices=["auto", "mailbox", "page"],
+        default="auto",
+        help=(
+            "Where to look for the answer: mailbox = shared board only, "
+            "page = the target tab's own DOM only (required for ChatGPT, which "
+            "cannot write local files), auto = whichever fires first (default)"
+        ),
+    )
+    p_poke.add_argument(
+        "--no-record-page-reply",
+        action="store_true",
+        help="Do not mirror a page-captured reply back into the shared mailbox",
+    )
     p_poke.add_argument("--force", action="store_true", help="Send even if target appears busy generating")
 
     args = parser.parse_args()
