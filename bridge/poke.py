@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -130,6 +131,63 @@ def read_editor_text(loc) -> str:
         return ""
 
 
+MAILBOX_LOCK_SUFFIX = ".lock"
+MAILBOX_LOCK_TIMEOUT_SEC = 8.0
+MAILBOX_LOCK_STALE_SEC = 30.0
+
+
+def acquire_mailbox_lock(mailbox_path: Path, timeout_sec: float = MAILBOX_LOCK_TIMEOUT_SEC) -> tuple[int | None, Path]:
+    """Create ``<mailbox>.lock`` exclusively so two writers cannot interleave.
+
+    Returns ``(fd, lock_path)``; ``fd`` is ``None`` when the lock could not be
+    taken in time. A lock older than ``MAILBOX_LOCK_STALE_SEC`` is treated as
+    left over from a crashed writer and reclaimed.
+    """
+    lock_path = mailbox_path.with_name(mailbox_path.name + MAILBOX_LOCK_SUFFIX)
+    deadline = time.time() + timeout_sec
+    while True:
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            return fd, lock_path
+        except FileExistsError:
+            try:
+                if time.time() - lock_path.stat().st_mtime > MAILBOX_LOCK_STALE_SEC:
+                    lock_path.unlink()
+                    continue
+            except OSError:
+                pass
+            if time.time() >= deadline:
+                return None, lock_path
+            time.sleep(0.05)
+        except OSError:
+            return None, lock_path
+
+
+def release_mailbox_lock(fd: int | None, lock_path: Path) -> None:
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        lock_path.unlink()
+    except OSError:
+        pass
+
+
+def append_mailbox_block(mailbox_path: Path, block: str) -> int:
+    """Append one prepared block under the mailbox lock; return the new size."""
+    mailbox_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, lock_path = acquire_mailbox_lock(mailbox_path)
+    try:
+        with mailbox_path.open("a", encoding="utf-8") as f:
+            f.write(block)
+            f.flush()
+    finally:
+        release_mailbox_lock(fd, lock_path)
+    return mailbox_path.stat().st_size
+
+
 def append_mailbox_message(mailbox_path: Path, sender: str, receiver: str, subject: str, body: str) -> int:
     mailbox_path.parent.mkdir(parents=True, exist_ok=True)
     now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -140,9 +198,7 @@ def append_mailbox_message(mailbox_path: Path, sender: str, receiver: str, subje
         f"- **Message**: {body}\n"
         f"- **Mailbox**: `{mailbox_path}`\n"
     )
-    with mailbox_path.open("a", encoding="utf-8") as f:
-        f.write(block)
-    return mailbox_path.stat().st_size
+    return append_mailbox_block(mailbox_path, block)
 
 
 BLOCK_SEPARATOR = "\n---\n"
@@ -220,9 +276,7 @@ def append_captured_reply(mailbox_path: Path, sender: str, receiver: str, subjec
         f"{quoted}\n"
         f"- **Mailbox**: `{mailbox_path}`\n"
     )
-    with mailbox_path.open("a", encoding="utf-8") as f:
-        f.write(block)
-    return mailbox_path.stat().st_size
+    return append_mailbox_block(mailbox_path, block)
 
 
 def read_reply_state(page: Page, target: str) -> tuple[int, str]:
@@ -393,11 +447,25 @@ def cmd_close(host: str, port: int) -> dict[str, Any]:
                 "already_closed": True,
                 "note": f"Nothing to close: {e}",
             }
+        # On a CDP connection ``browser.close()`` only disconnects; the real
+        # shutdown is the ``Browser.close`` CDP command, which lets Chrome flush
+        # its profile before exiting.
         try:
-            browser.close()
-            return {"ok": True, "endpoint": endpoint, "closed": True}
-        except Exception as e:
-            return {"ok": False, "endpoint": endpoint, "error": f"Failed to close bridge browser: {e}"}
+            session = browser.new_browser_cdp_session()
+            session.send("Browser.close")
+            return {"ok": True, "endpoint": endpoint, "closed": True, "method": "cdp:Browser.close"}
+        except Exception as cdp_error:
+            try:
+                browser.close()
+                return {
+                    "ok": True,
+                    "endpoint": endpoint,
+                    "closed": True,
+                    "method": "disconnect-only",
+                    "note": f"Browser.close failed ({cdp_error}); the process may still be running",
+                }
+            except Exception as e:
+                return {"ok": False, "endpoint": endpoint, "error": f"Failed to close bridge browser: {e}"}
     finally:
         try:
             playwright.stop()

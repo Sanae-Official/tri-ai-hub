@@ -106,6 +106,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge\bridge_ctl.ps1 -Act
 
 发送前还会回读输入框：`insert_text` 被吞掉、发送按钮仍为 disabled 时直接返回 `ok: false` + 原因，不再假装成功。
 
+### 并发与自愈
+
+- **信箱写入加锁**：追加消息前会独占创建 `mailbox/public_board.md.lock`，最多等 8 秒；超过 30 秒的锁视为崩溃残留并自动回收。两个进程同时写也不会把消息块写串。
+- **看门狗不再打断进行中的会话**：DSH 端口 PID 变化后不会立刻重启 `gemini-pc-agent`，而是先看 agent 日志最近 `dsh_watchdog_quiet_sec`（默认 20 秒）内有没有活动；有活动就挂起重启，最多延后 `dsh_watchdog_max_defer_sec`（默认 300 秒），期间每轮复查，空闲了再动手。两个值都能在 `config.json` 里改。
+- **优雅关闭**：`bridge_ctl.ps1 -Action stop` 先发 CDP `Browser.close`（不是 `browser.close()`——那只是断开连接，Chrome 还活着），等 10 秒，进程还在才强杀，最后清理残留 `SingletonLock`。
+
 ---
 
 ## 日常常用操作

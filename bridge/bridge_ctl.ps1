@@ -228,13 +228,22 @@ function Start-Bridge([bool]$ForceVisible) {
         $urls = @("https://chatgpt.com/", "https://gemini.google.com/app")
     }
     $urlArgs = ($urls | ForEach-Object { "`"$_`"" }) -join " "
-    $cmdLine = "`"$exe`" --remote-debugging-port=$port --user-data-dir=`"$ProfileDir`" --no-first-run --no-default-browser-check --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding $urlArgs"
+    $argString = "--remote-debugging-port=$port --user-data-dir=`"$ProfileDir`" --no-first-run --no-default-browser-check --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding $urlArgs"
+    $cmdLine = "`"$exe`" $argString"
 
-    $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdLine }
-    if ($res.ReturnValue -ne 0) {
-        throw "Failed to launch detached Chrome (ReturnValue=$($res.ReturnValue))."
+    try {
+        $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdLine }
+        if ($res.ReturnValue -ne 0) {
+            throw "Failed to launch detached Chrome (ReturnValue=$($res.ReturnValue))."
+        }
+        Write-Output "START: launched detached Chrome PID=$($res.ProcessId) on port $port."
+    } catch {
+        # Some hardened / sandboxed hosts deny WMI process creation. The browser
+        # still outlives this script, so Start-Process is a usable fallback.
+        Write-Warning "Win32_Process.Create unavailable ($_); falling back to Start-Process."
+        $proc = Start-Process -FilePath $exe -ArgumentList $argString -PassThru
+        Write-Output "START: launched Chrome PID=$($proc.Id) on port $port (no-detach fallback)."
     }
-    Write-Output "START: launched detached Chrome PID=$($res.ProcessId) on port $port."
 
     $deadline = (Get-Date).AddSeconds(15)
     $ready = $false
