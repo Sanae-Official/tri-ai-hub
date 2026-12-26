@@ -93,6 +93,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge\bridge_ctl.ps1 -Act
 
 ### 回信从哪来（很重要）
 
+> 选择器会随站点改版失效：ChatGPT 2026-12 之后的 DOM 用
+> `[data-transcript-key^="assistant-message"]`（旧的 `data-message-author-role` 已经没了），
+> `poke.py` 里两条都留着，取文案时会把 `h4` 表头和 `aria-hidden` 节点剥掉。
+
 网页版 ≠ API，两家能做的事不一样：
 
 | 目标 | 能写本地信箱？ | `poke.py` 怎么拿回信 |

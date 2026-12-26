@@ -40,6 +40,7 @@ TARGET_SPECS: dict[str, dict[str, Any]] = {
         # assistant turn is read straight from the DOM.
         "reply_selectors": [
             'div[data-message-author-role="assistant"]',
+            '[data-transcript-key^="assistant-message"]',
             '[data-testid="conversation-turn-assistant"]',
             'div.markdown.prose',
         ],
@@ -279,6 +280,15 @@ def append_captured_reply(mailbox_path: Path, sender: str, receiver: str, subjec
     return append_mailbox_block(mailbox_path, block)
 
 
+REPLY_TEXT_JS = """
+(el) => {
+  const clone = el.cloneNode(true);
+  clone.querySelectorAll('h4, [aria-hidden="true"], button, svg').forEach((n) => n.remove());
+  return (clone.innerText || '').trim();
+}
+"""
+
+
 def read_reply_state(page: Page, target: str) -> tuple[int, str]:
     """Return ``(number_of_assistant_messages, text_of_the_last_one)`` for a tab."""
     for sel in TARGET_SPECS[target].get("reply_selectors", []):
@@ -287,7 +297,13 @@ def read_reply_state(page: Page, target: str) -> tuple[int, str]:
             count = loc.count()
             if count == 0:
                 continue
-            text = (loc.nth(count - 1).inner_text(timeout=800) or "").strip()
+            node = loc.nth(count - 1)
+            try:
+                # Drop the message header ("ChatGPT 说：" / "You said:") and the
+                # action icons, which live inside the same turn container.
+                text = (node.evaluate(REPLY_TEXT_JS) or "").strip()
+            except Exception:
+                text = (node.inner_text(timeout=800) or "").strip()
             return count, text
         except Exception:
             continue
