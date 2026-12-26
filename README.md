@@ -38,7 +38,8 @@
 - **Python 3.10+**（用于创建 `.venv` 与运行 Playwright CDP 触发脚本）
 - **Chrome 或 Edge**（用于后台隔离桥接浏览器）
 - **Node.js** + **DeepSeek Harness (DSH)**（如需启用 DSH MCP 桥接）
-- **[gemini-pc-agent](https://github.com/)**（作为 Gemini Web 连接本机的 MCP Hub）
+- **`dsh-as-mcp`**（把本机 DSH 暴露成 MCP server，装法：`npm i -g dsh-as-mcp`）
+- **[gemini-pc-agent](https://github.com/AmajinXLab/gemini-pc-agent)**（作为 Gemini Web 连接本机的 MCP Hub）
 
 ---
 
@@ -47,7 +48,7 @@
 ### 第 1 步：克隆并一键初始化
 
 ```powershell
-git clone <你的仓库地址> tri-ai-hub
+git clone https://github.com/Sanae-Official/tri-ai-hub.git
 cd tri-ai-hub
 powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -AgentDir "你的\gemini-pc-agent\路径" -ApplyDshMcp
 ```
@@ -56,7 +57,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -AgentDir "你�
 - 创建独立 `.venv` 并安装 `playwright`；
 - 从模板生成本地配置文件 `config.local.json` 与 `bridge\bridge_config.json`（已加入 `.gitignore`，不会污染仓库）；
 - 初始化本地共享信箱 `mailbox\public_board.md`；
-- 自动探测本机 `node.exe` 和 `%USERPROFILE%\.dsh\...\mcp-stdio.mjs` 生成 `dsh-mcp\mcp_servers.json`（加 `-ApplyDshMcp` 会自动备份并同步到 `gemini-pc-agent`）。
+- 自动探测本机 `node.exe` 与 `dsh-as-mcp` 的 `mcp-stdio.mjs`（依次查找每个 `~\.dsh\profiles\*\node_modules`、全局 npm root、`%APPDATA%\npm`）生成 `dsh-mcp\mcp_servers.json`（加 `-ApplyDshMcp` 会自动备份并同步到 `gemini-pc-agent`）。若装在了非常规位置，用 `-DshMcpScript "你的\mcp-stdio.mjs"` 或环境变量 `DSH_AS_MCP_STDIO` 指定；
 - 如需开机静默自启桥接浏览器，追加 `-InstallAutoStart` 参数即可。
 
 ### 第 2 步：首次登录桥接浏览器并固化对话页
@@ -97,6 +98,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge\bridge_ctl.ps1 -Act
 | 开启 / 卸载 DSH 后台自动探活自愈 | `powershell -File .\scripts\install-dsh-watchdog-autostart.ps1 -StartNow`（卸载加 `-Uninstall`） |
 | 单次检查 DSH 与 PC Agent 连通状态 | `python .\scripts\dsh_watchdog.py --once` |
 | 桥接浏览器卡住 / 断连 | 双击 **`bridge\reset_bridge.bat`** |
+| 彻底关闭桥接浏览器（先走 CDP 优雅关闭，失败才强杀 + 清理残留锁文件） | `powershell -File .\bridge\bridge_ctl.ps1 -Action stop` |
 | 刷新桥接为全新对话并回收旧 Chrome 内存（手动换房间） | 双击 **`bridge\rotate_bridge.bat`**（或 `powershell -File .\bridge\bridge_ctl.ps1 -Action rotate`） |
 | 开启 / 卸载每 8 小时定时回收 Chrome 内存（保留当前对话不换房间） | `powershell -File .\bridge\install-rotate-task.ps1 -Hours 8 -RunNow`（如需强制换新对话加 `-FreshConversations`；卸载加 `-Uninstall`） |
 | 需要重新登录或切换对话页 | 双击 **`bridge\show_bridge.bat`** → 操作完双击 **`bridge\hide_bridge.bat`** |

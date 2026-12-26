@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -139,8 +140,11 @@ def main() -> int:
 if __name__ == "__main__":
     rc = main()
     print()
-    try:
-        input("Press Enter to close...")
-    except EOFError:
-        pass
+    # Only pause for a human double-clicking the .cmd; never block when invoked
+    # from automation, a scheduler, or a pipe.
+    if sys.stdin is not None and sys.stdin.isatty():
+        try:
+            input("Press Enter to close...")
+        except (EOFError, KeyboardInterrupt):
+            pass
     raise SystemExit(rc)

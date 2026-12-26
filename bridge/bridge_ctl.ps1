@@ -114,11 +114,25 @@ public static class BridgeWin32 {
 }
 "@
 
+$script:Win32Ready = $false
 if (-not ("BridgeWin32" -as [type])) {
-    Add-Type -TypeDefinition $win32Code -Language CSharp
+    try {
+        Add-Type -TypeDefinition $win32Code -Language CSharp -ErrorAction Stop
+        $script:Win32Ready = $true
+    } catch {
+        # Some locked-down hosts refuse in-memory compilation. Only hide/show
+        # need it; stop/status/save-tabs must still work.
+        Write-Warning "Win32 window helper unavailable ($_); hide/show will be skipped."
+    }
+} else {
+    $script:Win32Ready = $true
 }
 
 function Set-BridgeVisibility([bool]$Show) {
+    if (-not $script:Win32Ready) {
+        Write-Output "WINDOW_HELPER_UNAVAILABLE"
+        return 0
+    }
     $pids = Get-BridgeChromePids
     if ($pids.Count -eq 0) {
         Write-Output "NO_BRIDGE_CHROME_PROCESS"
@@ -129,17 +143,69 @@ function Set-BridgeVisibility([bool]$Show) {
     return $n
 }
 
+function Clear-StaleLockFiles {
+    # A force-killed Chrome leaves SingletonLock/SingletonCookie/SingletonSocket
+    # behind; the next launch may then refuse the profile or silently attach to
+    # a dead instance. Only clean them once no bridge process is left.
+    if ((Get-BridgeChromePids).Count -gt 0) { return }
+    foreach ($name in @("SingletonLock", "SingletonCookie", "SingletonSocket")) {
+        $lockFile = Join-Path $ProfileDir $name
+        if (Test-Path -LiteralPath $lockFile) {
+            Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Stop-Bridge {
-    $pids = Get-BridgeChromePids
+    $pids = @(Get-BridgeChromePids)
     if ($pids.Count -eq 0) {
         Write-Output "STOP: already stopped."
+        Clear-StaleLockFiles
         return
     }
-    foreach ($procId in $pids) {
-        Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+
+    # 1) Ask Chrome to close itself over CDP first: cookies, login state and the
+    #    current conversation are flushed to the profile before it goes away.
+    $graceful = $false
+    try {
+        $env:PYTHONIOENCODING = "utf-8"
+        $py = Get-PythonExe
+        $raw = & $py $PokePy @(Get-PokeTargetArgs) close 2>$null
+        $obj = $null
+        if ($raw) { $obj = ($raw -join "`n") | ConvertFrom-Json }
+        if ($obj -and $obj.ok) { $graceful = $true }
+    } catch {
+        Write-Output "STOP: graceful close unavailable ($_); falling back to process termination."
     }
-    Start-Sleep -Milliseconds 1200
-    Write-Output "STOP: terminated $($pids.Count) bridge process(es)."
+
+    $deadline = (Get-Date).AddSeconds(10)
+    while ((Get-Date) -lt $deadline -and (Get-BridgeChromePids).Count -gt 0) {
+        Start-Sleep -Milliseconds 300
+    }
+
+    # 2) Force-terminate whatever is still alive after the graceful attempt.
+    $left = @(Get-BridgeChromePids)
+    if ($left.Count -gt 0) {
+        foreach ($procId in $left) {
+            Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+        }
+        $deadline = (Get-Date).AddSeconds(5)
+        while ((Get-Date) -lt $deadline -and (Get-BridgeChromePids).Count -gt 0) {
+            Start-Sleep -Milliseconds 200
+        }
+    }
+
+    Clear-StaleLockFiles
+    $remaining = (Get-BridgeChromePids).Count
+    if ($remaining -gt 0) {
+        Write-Output "STOP: WARN $remaining bridge process(es) still alive after termination."
+        return
+    }
+    if ($graceful -and $left.Count -eq 0) {
+        Write-Output "STOP: closed $($pids.Count) bridge process(es) gracefully."
+    } else {
+        Write-Output "STOP: terminated $($pids.Count) bridge process(es)."
+    }
 }
 
 function Start-Bridge([bool]$ForceVisible) {
@@ -191,16 +257,24 @@ function Start-Bridge([bool]$ForceVisible) {
     }
 }
 
+function Get-PokeTargetArgs {
+    # poke.py defaults to 127.0.0.1:9222; always hand it the port from
+    # bridge_config.json instead, otherwise a customised port silently talks
+    # to the wrong endpoint.
+    $cfg = Load-Config
+    return @("--host", "127.0.0.1", "--port", [string][int]$cfg.port)
+}
+
 function Get-BridgeStatus {
     $env:PYTHONIOENCODING = "utf-8"
     $py = Get-PythonExe
-    & $py $PokePy status
+    & $py $PokePy @(Get-PokeTargetArgs) status
 }
 
 function Save-CurrentTabs {
     $env:PYTHONIOENCODING = "utf-8"
     $py = Get-PythonExe
-    $raw = & $py $PokePy status
+    $raw = & $py $PokePy @(Get-PokeTargetArgs) status
     $obj = $raw | ConvertFrom-Json
     if (-not $obj.ok) {
         throw "Bridge is not running; cannot save tabs."
@@ -229,7 +303,7 @@ function Recycle-Bridge([bool]$ForceVisible, [bool]$ForceRecycle) {
         try {
             $env:PYTHONIOENCODING = "utf-8"
             $py = Get-PythonExe
-            $raw = & $py $PokePy check-idle
+            $raw = & $py $PokePy @(Get-PokeTargetArgs) check-idle
             $obj = $raw | ConvertFrom-Json
             if ($obj -and $obj.ok -and (-not $obj.idle)) {
                 Write-Output "RECYCLE: skipped because a bridge conversation is currently generating a reply (pass -Force to override)."
@@ -240,22 +314,37 @@ function Recycle-Bridge([bool]$ForceVisible, [bool]$ForceRecycle) {
         }
     }
 
-    # Only persist specific conversation URLs (/c/... or /app/<id>); never overwrite locked sessions with generic homepages
+    # Only persist specific conversation URLs (/c/... or /app/<id>); never
+    # overwrite locked sessions with generic homepages. Merge per target so a
+    # single-AI setup still persists its conversation URL.
     if ($existing -and (Test-Path $ConfigPath)) {
         try {
             $env:PYTHONIOENCODING = "utf-8"
             $py = Get-PythonExe
-            $stRaw = & $py $PokePy status
+            $stRaw = & $py $PokePy @(Get-PokeTargetArgs) status
             $stObj = $stRaw | ConvertFrom-Json
             if ($stObj -and $stObj.ok -and $stObj.tabs) {
-                $specific = @()
+                $specific = @{}
                 foreach ($t in $stObj.tabs) {
-                    if (($t.target -eq "chatgpt" -and $t.url -match "/c/") -or ($t.target -eq "gemini" -and $t.url -match "/app/[^/?#]+")) {
-                        $specific += $t.url
+                    if ($t.target -eq "chatgpt" -and $t.url -match "/c/") {
+                        $specific["chatgpt"] = $t.url
+                    } elseif ($t.target -eq "gemini" -and $t.url -match "/app/[^/?#]+") {
+                        $specific["gemini"] = $t.url
                     }
                 }
-                if ($specific.Count -ge 2) {
-                    $cfg.urls = $specific
+                if ($specific.Count -gt 0) {
+                    $merged = @()
+                    foreach ($u in @($cfg.urls)) {
+                        $target = if ($u -match "chatgpt\.com") { "chatgpt" } elseif ($u -match "gemini\.google\.com") { "gemini" } else { "other" }
+                        if ($target -ne "other" -and $specific.ContainsKey($target)) {
+                            $merged += $specific[$target]
+                            $specific.Remove($target)
+                        } else {
+                            $merged += $u
+                        }
+                    }
+                    foreach ($target in $specific.Keys) { $merged += $specific[$target] }
+                    $cfg.urls = $merged
                     $cfg | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 $ConfigPath
                 }
             }
@@ -277,7 +366,7 @@ function Rotate-Bridge([bool]$ForceVisible, [bool]$ForceRotate) {
         try {
             $env:PYTHONIOENCODING = "utf-8"
             $py = Get-PythonExe
-            $raw = & $py $PokePy check-idle
+            $raw = & $py $PokePy @(Get-PokeTargetArgs) check-idle
             $obj = $raw | ConvertFrom-Json
             if ($obj -and $obj.ok -and (-not $obj.idle)) {
                 Write-Output "ROTATE: skipped because a bridge conversation is currently generating a reply (pass -Force to override)."

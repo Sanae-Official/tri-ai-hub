@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -118,16 +119,43 @@ def append_mailbox_message(mailbox_path: Path, sender: str, receiver: str, subje
     return mailbox_path.stat().st_size
 
 
+BLOCK_SEPARATOR = "\n---\n"
+BLOCK_HEADER_RE = re.compile(r"^###\s*\[[^\]]*\]\s*\S.*->", re.MULTILINE)
+
+
+def split_mailbox_blocks(text: str) -> list[str]:
+    """Split raw mailbox text into individual message blocks."""
+    normalized = text.replace("\r\n", "\n")
+    return [chunk.strip() for chunk in normalized.split(BLOCK_SEPARATOR) if chunk.strip()]
+
+
+def is_complete_message_block(block: str) -> bool:
+    """A block only counts once its header and body are both fully written."""
+    return bool(BLOCK_HEADER_RE.search(block)) and "**Message**" in block
+
+
 def wait_for_mailbox_reply(mailbox_path: Path, baseline_size: int, timeout_sec: int, poll_sec: float = 2.0) -> dict[str, Any]:
+    """Poll for a complete message block appended after ``baseline_size``.
+
+    Raw byte growth alone is a poor signal: any writer (or a half-flushed
+    append) can trip it, and a multi-byte UTF-8 character split across the
+    baseline offset decodes to garbage. So we only report a reply once a full
+    block (``### [ts] A -> B | subject`` + ``- **Message**: ...``) is visible.
+    """
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
         if mailbox_path.exists():
             cur_size = mailbox_path.stat().st_size
-            if cur_size > baseline_size:
+            if cur_size != baseline_size:
                 raw = mailbox_path.read_bytes()
-                new_text = raw[baseline_size:].decode("utf-8", errors="replace").strip()
-                if new_text:
-                    return {"received": True, "reply_text": new_text, "new_size": cur_size}
+                if cur_size > baseline_size:
+                    new_text = raw[baseline_size:].decode("utf-8", errors="replace")
+                else:
+                    # Mailbox was truncated or rewritten; fall back to the whole file.
+                    new_text = raw.decode("utf-8", errors="replace")
+                for block in reversed(split_mailbox_blocks(new_text)):
+                    if is_complete_message_block(block):
+                        return {"received": True, "reply_text": block, "new_size": cur_size}
         time.sleep(poll_sec)
     return {
         "received": False,
@@ -185,6 +213,32 @@ def cmd_check_idle(host: str, port: int) -> dict[str, Any]:
         }
 
 
+def cmd_close(host: str, port: int) -> dict[str, Any]:
+    """Ask the bridge browser to shut itself down over CDP (graceful, keeps cookies)."""
+    endpoint = make_cdp_endpoint(host, port)
+    playwright = sync_playwright().start()
+    try:
+        try:
+            browser = playwright.chromium.connect_over_cdp(endpoint, timeout=5000)
+        except Exception as e:
+            return {
+                "ok": True,
+                "endpoint": endpoint,
+                "already_closed": True,
+                "note": f"Nothing to close: {e}",
+            }
+        try:
+            browser.close()
+            return {"ok": True, "endpoint": endpoint, "closed": True}
+        except Exception as e:
+            return {"ok": False, "endpoint": endpoint, "error": f"Failed to close bridge browser: {e}"}
+    finally:
+        try:
+            playwright.stop()
+        except Exception:
+            pass
+
+
 def cmd_rotate(args: argparse.Namespace) -> dict[str, Any]:
     endpoint = make_cdp_endpoint(args.host, args.port)
     default_fresh = {
@@ -235,7 +289,8 @@ def cmd_rotate(args: argparse.Namespace) -> dict[str, Any]:
         closed_count = 0
         for page in old_pages:
             t = detect_target(page.url)
-            if args.target == "all" or t in targets or t == "other":
+            # Only rotate the tabs we actually replaced; never touch unrelated tabs.
+            if t in targets:
                 try:
                     page.close()
                     closed_count += 1
@@ -375,6 +430,7 @@ def main() -> int:
 
     sub.add_parser("status", help="Inspect bridge browser status and open AI tabs")
     sub.add_parser("check-idle", help="Check whether all open AI tabs are idle (not generating)")
+    sub.add_parser("close", help="Gracefully close the bridge browser over CDP")
 
     p_rotate = sub.add_parser("rotate", help="Open fresh conversation tabs and close old tabs in place")
     p_rotate.add_argument("--target", choices=["all", "chatgpt", "gemini"], default="all", help="Target tabs to rotate")
@@ -396,6 +452,8 @@ def main() -> int:
         out = cmd_status(args.host, args.port)
     elif args.cmd == "check-idle":
         out = cmd_check_idle(args.host, args.port)
+    elif args.cmd == "close":
+        out = cmd_close(args.host, args.port)
     elif args.cmd == "rotate":
         out = cmd_rotate(args)
     else:
