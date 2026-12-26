@@ -130,3 +130,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge\bridge_ctl.ps1 -Act
 - 所有运行期敏感文件均已列入 `.gitignore`：`bridge/chrome-profile/`（浏览器 Cookie/登录态）、`config.local.json`、`bridge/bridge_config.json`（个人对话链接）、`dsh-mcp/mcp_servers.json`、`mailbox/public_board.md`（个人聊天记录）。
 - `bridge/bridge_ctl.ps1` 仅精确匹配本仓库 `bridge\chrome-profile` 进程，绝不误杀你的日常浏览器。
 - `refresh-dsh-handshake.cmd` 全程纯 ASCII，避免 Windows 控制台 GBK/UTF-8 编码错乱。
+- **使用前提请先看清**：本方案不调用任何官方 API，而是用 CDP 驱动你**已登录**的 ChatGPT / Gemini 网页会话。两家服务条款对自动化访问各有约束，账号风控与合规风险由使用者自行判断和承担；介意的话请改用官方 API 串联。
